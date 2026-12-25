@@ -74,6 +74,7 @@ SCENARIOS = {
     "tls12-oversize": "a whole TLS 1.2 handshake, then the echo in a record of 2^14 + 1 bytes of plaintext",
     "no-echo": "a ServerHello that does not echo the session id",
     "hrr-group": "a HelloRetryRequest for secp521r1, which the client does not offer",
+    "hrr-unoffered-p256": "a malicious HelloRetryRequest for P-256 excluded by an explicit policy",
     "hrr-p256": "a HelloRetryRequest for secp256r1, then the handshake in it",
     "hrr-p384": "a HelloRetryRequest for secp384r1, then the handshake in it",
     "hrr-p384-bad": "a HelloRetryRequest for secp384r1, then a ServerHello whose share is off the curve",
@@ -381,13 +382,20 @@ class Conn:
         e = ext(23, b"") + ext(0xff01, b"\x00")
         sh = message(2, b"\x03\x03" + server_random + b"\x20" + os.urandom(32) + struct.pack(">HB", 0xc02b, 0) + struct.pack(">H", len(e)) + e)
         entries = b"".join(len(d).to_bytes(3, "big") + d for d in (der(self.pki.leaves["p256"]), der(self.pki.inter)))
+        if s == "tls12-evidence-malformed":
+            leaf = der(self.pki.leaves["p256"])
+            entries = len(leaf).to_bytes(3, "big") + leaf + b"\x00\x00\x01\x00"
         cert = message(11, len(entries).to_bytes(3, "big") + entries)
         key = x25519.X25519PrivateKey.generate()
         params = b"\x03\x00\x1d\x20" + key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
         signature = self.pki.keys["p256"].sign(client_random + server_random + params, ec.ECDSA(hashes.SHA256()))
+        if s == "tls12-evidence-bad-ske":
+            signature = signature[:-1] + bytes([signature[-1] ^ 1])
         ske = message(12, params + struct.pack(">HH", 0x0403, len(signature)) + signature)
         done = message(14, b"")
         self.sock.sendall(plain(22, sh + cert + ske + done))
+        if s in ("tls12-evidence-bad-ske", "tls12-evidence-malformed"):
+            return
         transcript = ch + sh + cert + ske + done
         # The client's ClientKeyExchange, its ChangeCipherSpec, then its
         # Finished under its keys.
@@ -410,7 +418,11 @@ class Conn:
             "the client's TLS 1.2 Finished"
         transcript += finished
         ours = message(20, prf("sha256", master, b"server finished", hashlib.sha256(transcript).digest(), 12))
+        if s == "tls12-evidence-bad-finished":
+            ours = ours[:-1] + bytes([ours[-1] ^ 1])
         self.sock.sendall(plain(20, b"\x01") + writer.seal(22, ours))
+        if s == "tls12-evidence-bad-finished":
+            return
         type_, data = reader.open(*self.record())
         assert type_ == 23, f"a record of type {type_} where the client's request belongs"
         echo = b"echo:" + data
@@ -437,7 +449,8 @@ class Conn:
             assert exts.get(43) == b"\x02\x03\x04", f"supported_versions {exts.get(43)!r}, not TLS 1.3 alone"
             assert not [x for x in suites if x >> 8 != 0x13], f"TLS 1.2 suites offered: {suites}"
             assert 23 not in exts and 0xff01 not in exts, "TLS 1.2's extensions offered"
-        if s in ("tls12-split-by-data", "tls12-oversize"):
+        if s in ("tls12-split-by-data", "tls12-oversize", "tls12-evidence-bad-ske",
+                 "tls12-evidence-malformed", "tls12-evidence-bad-finished"):
             self.serve12(s, ch)
             return
         if s.startswith("tls12-"):
@@ -485,17 +498,20 @@ class Conn:
             entries = key_shares(exts)
             assert [(g, len(k)) for g, k in entries] == [(0x11ec, 1216), (0x1d, 32)], f"key shares {[(g, len(k)) for g, k in entries]}"
             assert entries[0][1][1184:] == entries[1][1], "the hybrid share's X25519 key is not the X25519 share"
-        if s in ("hrr-cookie", "hrr-group", "hrr-p256", "hrr-p384", "hrr-p384-bad", "hrr-hybrid"):
+        if s in ("hrr-cookie", "hrr-group", "hrr-unoffered-p256", "hrr-p256", "hrr-p384", "hrr-p384-bad", "hrr-hybrid"):
             offered = [int.from_bytes(groups[k:k + 2], "big") for k in range(2, len(groups), 2)]
-            assert 0x17 in offered and 0x18 in offered, f"secp256r1 and secp384r1 not among the client's groups {offered}"
+            if s != "hrr-unoffered-p256":
+                assert 0x17 in offered and 0x18 in offered, f"secp256r1 and secp384r1 not among the client's groups {offered}"
+            else:
+                assert offered == [0x1d], f"expected X25519 only, got {offered}"
             retry_random = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
             asked = {"hrr-cookie": ext(44, struct.pack(">H", 8) + b"cookie!!"), "hrr-group": ext(51, b"\x00\x19"),
-                     "hrr-p256": ext(51, b"\x00\x17"), "hrr-p384": ext(51, b"\x00\x18"), "hrr-p384-bad": ext(51, b"\x00\x18"),
+                     "hrr-unoffered-p256": ext(51, b"\x00\x17"), "hrr-p256": ext(51, b"\x00\x17"), "hrr-p384": ext(51, b"\x00\x18"), "hrr-p384-bad": ext(51, b"\x00\x18"),
                      "hrr-hybrid": ext(51, b"\x11\xec")}[s]
             e = ext(43, b"\x03\x04") + asked
             hrr = message(2, b"\x03\x03" + retry_random + bytes([len(sid)]) + sid + struct.pack(">HB", suite, 0) + struct.pack(">H", len(e)) + e)
             self.sock.sendall(plain(22, hrr))
-            if s in ("hrr-group", "hrr-hybrid"):
+            if s in ("hrr-group", "hrr-unoffered-p256", "hrr-hybrid"):
                 return
             first = schedule.digest(ch)
             ch2, sid, suites, sni, share, alpn, exts = self.client_hello()
@@ -636,6 +652,9 @@ class Conn:
         entry_ext = [leaf_ext if i == 0 or s == "cert-entry-ext" else b"" for i in range(len(sent))]
         entries = b"" if s == "cert-empty" else b"".join(len(der(c)).to_bytes(3, "big") + der(c) + len(e).to_bytes(2, "big") + e
                                                          for c, e in zip(sent, entry_ext))
+        if s == "evidence-malformed":
+            leaf_der = der(leaf)
+            entries = len(leaf_der).to_bytes(3, "big") + leaf_der + b"\x00\x00" + b"\x00\x00\x01\x00\x00\x00"
         messages.append(message(11, b"\x00" + len(entries).to_bytes(3, "big") + entries))
         if s == "cert-empty":
             messages.append(message(15, b"\x04\x03\x00\x00"))
@@ -696,7 +715,7 @@ class Conn:
         if s in ("bad-finished", "bad-cv", "cv-pkcs1", "cv-wrong-curve", "unsolicited-ext", "alpn-unoffered",
                  "wrong-host", "untrusted", "expired", "bad-record-mac", "cert-empty", "certreq-no-sigalgs", "cert-many", "ku-no-sign",
                  "certreq-context", "cert-entry-ext", "sni-ack-data", "staple-garbage", "staple-type", "staple-empty",
-                 "staple-twice", "staple-other-cert") or (psk is not None and s in ("resume-cert", "early-unoffered")):
+                 "staple-twice", "staple-other-cert", "evidence-malformed") or (psk is not None and s in ("resume-cert", "early-unoffered")):
             return
 
         master = schedule.extract(schedule.derive(hs, b"derived", b""), bytes(schedule.size))

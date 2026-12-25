@@ -2,9 +2,8 @@
 
 This is a proposal for a few generic TLS primitives useful to certificate
 inventory, monitoring and diagnostics tools. It is not a request for scanner
-or application-specific behavior in the standard library. The first slice
-(exact explicit leaf anchors) has experimental code in this branch; the
-other items below are design proposals, not implemented features.
+or application-specific behavior in the standard library. All five slices have experimental code and synthetic regressions in this
+branch, preserving the existing defaults.
 
 ## Implemented experiment: exact explicit leaf anchor
 
@@ -46,10 +45,9 @@ changing the leaf-anchor option after obtaining a cached ticket. Normal CA
 paths and default CA-only behavior should remain unchanged; a mixed leaf/CA
 trust bundle should return the valid CA path.
 
-## Proposed: expose the exact peer-presented certificate list
+## Implemented experiment: expose the exact peer-presented certificate list
 
-Add an observation such as `TlsClient#presented_certificates`. It should be
-the actual certificate list in wire order, without local trust anchors being
+`TlsClient#presented_certificates` returns the actual certificate list in wire order, without local trust anchors being
 inserted by path construction. Keep `peer_certificates` meaning the
 authenticated, constructed path. Resumption without a Certificate message
 must not claim to have newly received a list.
@@ -59,10 +57,10 @@ while the client supplies the root; the presented list has the exact DER
 and order, while the verified list can have more certificates. Test both
 versions and resumed connections.
 
-## Proposed: retain evidence on a rejected handshake
+## Implemented experiment: retain evidence on a rejected handshake
 
-When a complete Certificate message has been parsed, expose its presented
-certificates on the returned `TlsError` even if authentication or a later
+When a complete Certificate message has been parsed,
+`TlsError#presented_certificates` exposes its presented certificates even if authentication or a later
 handshake step fails. This is explicitly *unauthenticated evidence*, not a
 trusted identity or usable TLS connection. No failure should return a usable
 connection. Failures before a complete Certificate message have no such
@@ -74,10 +72,10 @@ signature and later handshake failure all remain failures with the received
 list; malformed/incomplete pre-certificate handshakes lack a complete list.
 Ensure the same invariants for TLS 1.2 and 1.3.
 
-## Proposed: explicit upper TLS version bound
+## Implemented experiment: explicit upper TLS version bound
 
-`TlsConfig.max_version` defaulting to TLS 1.3 would allow testing a TLS 1.2-only
-offer. The ClientHello and server selection must obey the configured range;
+`TlsConfig.max_version` defaults to TLS 1.3. Set both min_version and max_version to TLS12
+for a TLS 1.2-only offer, or both to TLS13 for TLS 1.3 only. The ClientHello and server selection must obey the configured range;
 reject an invalid range before sending anything. Keep the existing default
 offer and forbid TLS 1.0/1.1. Preserve the setting in `dup`, and ensure session
 and connection reuse never ignores a narrowed range.
@@ -86,15 +84,18 @@ Tests: pin 1.2 or 1.3 to dual-version and single-version targets, reject
 out-of-range versions, maintain downgrade and ECH rules, and verify reuse
 under the same configuration versus changed bounds.
 
-## Proposed: explicit ordered named-group offer
+## Implemented experiment: explicit ordered named-group offer
 
-An optional ordered list of supported named groups, default nil (existing
-offer unchanged), would permit separately observing hybrid and classical
-key exchange. Accept only implemented groups. Define interaction with the
-existing post_quantum toggle, supported_groups, key shares, HelloRetryRequest,
-and ECH; reject a selected or retried group not offered. Account for TLS 1.2
-versus 1.3 applicability. Copy the policy and include it in connection/ticket
-reuse decisions. Do not equate handshake failure to unsupported peer capability.
+`TlsConfig.named_groups` accepts nil (the existing default offer), or a
+nonempty ordered array of exact names: `X25519MLKEM768`, `X25519`,
+`secp256r1`, `secp384r1`. Explicit lists override post_quantum; unknown and
+duplicate names are rejected before connecting. The first explicit group
+gets the initial key share; an offered but unshared group can be requested
+by HelloRetryRequest. Any unoffered selection or retry is rejected. TLS 1.2
+requires a classical group and TLS 1.2-only forbids explicit hybrid groups.
+ECH requires TLS 1.3 only. Copying is defensive and effective group order,
+version range and trust configuration all participate in ticket and HTTP
+connection reuse decisions. Do not equate handshake failure to unsupported peer capability.
 
 Tests: explicit X25519MLKEM768 to a hybrid-capable peer, classical groups
 individually, disallowed selection and HRR, version constraints, ECH and
@@ -102,16 +103,25 @@ resumption. Preserve default interoperability and existing security tests.
 
 ## Running the experiment
 
-The added synthetic regression uses the existing scripted TLS server and
+The added synthetic regressions use the existing scripted TLS server and
 Python cryptography (no external endpoints). From a compatible upstream
 checkout:
 
     IYI_PATH=src iyi build --release bench/std_tls_leaf_anchor_exercise.iyi -o /tmp/leaf-anchors
     python3 bench/std_tls_leaf_anchor_exercise.py /tmp/leaf-anchors -v
 
+    IYI_PATH=src iyi build --release bench/std_tls_certificate_evidence_exercise.iyi -o /tmp/evidence
+    python3 bench/std_tls_certificate_evidence_exercise.py /tmp/evidence -v
+
+    IYI_PATH=src iyi build --release bench/std_tls_offer_policy_exercise.iyi -o /tmp/offer-policy
+    python3 bench/std_tls_offer_policy_exercise.py /tmp/offer-policy -v
+
+    IYI_PATH=src iyi build --release bench/std_tls_exercise.iyi -o /tmp/tls-exercise
+    /tmp/tls-exercise
+
 These tests complement rather than replace the upstream X.509/TLS gates.
 The draft was exercised with the official 0.22.0 release compiler and
-released stdlib/prelude, substituting the exact changed X.509 and TLS
+released stdlib/prelude, substituting the exact changed X.509, TLS and HTTP
 modules from the current upstream snapshot. A full checkout of current
 master needs a compiler supporting its newer primitive annotations; full
 master compiler and cross-platform gates have not been verified. This is

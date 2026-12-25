@@ -3839,6 +3839,9 @@ pub struct HTTP
       under = keeping.tls || under
       through = keeping.resolver
     end
+    if secure && (problem = under.offer_error)
+      return HTTPError.new(problem.message)
+    end
     # A client that asks connects to an `https://` origin by its HTTPS
     # records, and takes a kept connection only when it was made under the
     # configuration its last connection by them was

@@ -1,0 +1,51 @@
+# Synthetic loopback tests for explicit version/group configuration.
+import std/tls::{TlsClient, TlsConfig, TlsError, TlsVersion}
+import std/http::{HTTPClient, Response}
+import std/socket::{IyiSocket}
+import std/x509::{Certificate}
+import std/file::{File}
+
+args = Program.args
+config = TlsConfig.new
+config.roots = Certificate.from_pem(File.read(args[1])).or_panic
+config.min_version = args[3] == "12" ? TlsVersion::TLS12 : TlsVersion::TLS13
+config.max_version = args[4] == "12" ? TlsVersion::TLS12 : TlsVersion::TLS13
+config.named_groups = args[5] == "default" ? nil : (args[5] == "empty" ? [] of String : args[5].split(','))
+if args[0] == "http"
+  client = HTTPClient.new(tls: config, timeout_ms: 3000)
+  first = client.request("GET", "https://localhost:#{args[2]}/", redirects: 0)
+  raise "first HTTPS request failed" unless first.is_a?(Response)
+  again = client.request("GET", "https://localhost:#{args[2]}/", redirects: 0)
+  raise "HTTPS keepalive failed" unless again.is_a?(Response) && client.connections_reused == 1
+  config.named_groups = ["secp384r1"]
+  refused = client.request("GET", "https://localhost:#{args[2]}/", redirects: 0)
+  raise "kept connection bypassed changed offer" if refused.is_a?(Response) || client.connections_reused != 1
+  client.close
+  puts "HTTPS offer policy honored"
+  exit(0)
+end
+if args[0] == "invalid-http"
+  client = HTTPClient.new(tls: config, timeout_ms: 3000)
+  result = client.request("GET", "https://localhost:#{args[2]}/", redirects: 0)
+  raise "invalid HTTPS policy was accepted" if result.is_a?(Response)
+  puts "invalid HTTPS policy refused before connection"
+  exit(2)
+end
+if args[0] == "invalid"
+  reply = TlsClient.connect("127.0.0.1", args[2].to_i, config, timeout_ms: 2000)
+  if reply.is_a?(TlsError)
+    puts reply.message
+    exit(2)
+  end
+  reply.abort
+  raise "invalid offer policy connected"
+end
+socket = IyiSocket.connect("127.0.0.1", args[2].to_i, 3000).or_panic
+reply = TlsClient.over(socket, args.size > 6 ? args[6] : "ok.tls.test", config, timeout_ms: 3000)
+if reply.is_a?(TlsError)
+  raise "failed handshake socket not closed" unless socket.closed?
+  puts reply.message
+  exit(2)
+end
+defer reply.abort
+puts "verified #{reply.version} #{reply.named_group}"
