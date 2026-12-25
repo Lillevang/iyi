@@ -667,8 +667,15 @@ pub struct X509
   # time, CA status, key usage, path length, name constraints, serverAuth,
   # key sizes, and no critical extension left unread. The host is checked
   # only when *host* is given: a TLS client must pass it. Revocation is
-  # not checked. There is no option to skip a check; give *now* to judge
-  # at another time.
+  # not checked. Give *now* to judge at another time.
+  #
+  # With *allow_leaf_anchor*, the exact DER of a non-CA certificate in
+  # *roots* may directly anchor that same leaf. Its ordinary leaf and
+  # distrust checks still apply; its issuer signature is not used to
+  # establish trust because the caller explicitly trusted the certificate
+  # itself. A different certificate with the same name or key does not
+  # match. The returned path has one certificate. With the default false,
+  # no leaf can anchor itself, and the usual CA path is required.
   #
   # ```iyi
   # import std/x509::{Certificate, X509, X509Error, SigningKey}
@@ -682,12 +689,15 @@ pub struct X509
   # ```
   def self.verify(leaf : Certificate, intermediates : Array(Certificate), roots : Array(Certificate),
                   host : String? = nil, now : Time = Time.utc, purpose : X509Purpose = X509Purpose::Server,
-                  distrusted : Array(Array(UInt8))? = nil) : Array(Certificate) | X509Error
+                  distrusted : Array(Array(UInt8))? = nil, allow_leaf_anchor : Bool = false) : Array(Certificate) | X509Error
     problem = leaf_error(leaf, host, now, purpose)
     return X509Error.new(problem) if problem
     search = X509Search.new(intermediates, roots, now, purpose, distrusted)
     problem = distrusted_error(leaf, search.distrusted, search.distrusted_keys)
     return X509Error.new(problem) if problem
+    if allow_leaf_anchor && roots.any? { |root| !root.ca && root.raw == leaf.raw }
+      return [leaf]
+    end
     chain = grow([leaf], 0, search)
     return chain if chain
     spent = search.spent

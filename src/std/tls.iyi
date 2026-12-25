@@ -695,6 +695,12 @@ pub class TlsConfig
   # status_request (RFC 7633, "must staple") always is. Off by default: a
   # staple that comes is checked either way (the module's header).
   property require_staple : Bool = false
+  # An exact non-CA certificate in the caller's explicit *roots* may
+  # directly anchor that same leaf. Off by default, and never applied
+  # to the system store. The leaf is still checked for the host, time,
+  # serverAuth and other leaf checks, and must prove possession of its
+  # private key during the TLS handshake. See X509.verify.
+  property allow_leaf_anchor : Bool = false
   # An ECHConfigList (RFC 9849 section 4) - a DNS HTTPS record's `ech`
   # value, or a refusal's `TlsError#retry_configs` - to encrypt the
   # ClientHello under: the name connected to, ALPN and the ticket go in
@@ -762,6 +768,7 @@ pub class TlsConfig
     made.min_version = @min_version
     made.post_quantum = @post_quantum
     made.require_staple = @require_staple
+    made.allow_leaf_anchor = @allow_leaf_anchor
     made.ech_configs = @ech_configs
     made.ech_grease = @ech_grease
     made
@@ -3202,7 +3209,8 @@ pub class TlsClient < TlsConnection
     return TlsError.new("the server sent no certificate", TlsAlert::DECODE_ERROR) if chain.empty?
     roots = @config.trusted_roots
     return roots if roots.is_a?(TlsError)
-    verified = X509.verify(chain[0], chain[1, chain.size - 1], roots, @name, @config.now || Time.utc, distrusted: @config.distrusted)
+    verified = X509.verify(chain[0], chain[1, chain.size - 1], roots, @name, @config.now || Time.utc,
+      distrusted: @config.distrusted, allow_leaf_anchor: @config.allow_leaf_anchor && !@config.roots.nil?)
     return TlsError.new("the server's certificate is not trusted: #{verified.message}", TlsAlert::BAD_CERTIFICATE) if verified.is_a?(X509Error)
     @peer_certificates = verified
     chain
@@ -3265,7 +3273,12 @@ pub class TlsClient < TlsConnection
     end
     response = OcspResponse.parse(der)
     return TlsError.new("the stapled OCSP response: #{response.message}", TlsAlert::BAD_CERTIFICATE_STATUS_RESPONSE) if response.is_a?(OcspError)
-    verdict = response.verify(leaf, @peer_certificates[1], @config.now || Time.utc, distrusted: @config.distrusted)
+    # A directly trusted leaf has no authenticated issuer in its path.
+    # Do not silently drop a staple or verify it against a peer-supplied,
+    # unauthenticated issuer. Fail closed until the caller supplies a CA path.
+    issuer = @peer_certificates[1]?
+    return TlsError.new("cannot check the stapled OCSP response without a verified issuer", TlsAlert::BAD_CERTIFICATE_STATUS_RESPONSE) unless issuer
+    verdict = response.verify(leaf, issuer, @config.now || Time.utc, distrusted: @config.distrusted)
     return TlsError.new("the stapled OCSP response: #{verdict.message}", TlsAlert::BAD_CERTIFICATE_STATUS_RESPONSE) if verdict.is_a?(OcspError)
     @ocsp_response = response
     @ocsp_status = verdict.status
@@ -3492,13 +3505,14 @@ end
 # that decide whom the connection trusts, what it presented and whether
 # it named its server in the clear: the roots, the identity, the time
 # certificates were checked at, the oldest version spoken, whether an
-# OCSP staple was required, and the ECHConfigList it was encrypted under.
+# OCSP staple was required, whether exact leaf anchors were enabled, and
+# the ECHConfigList it was encrypted under.
 # Whatever was made under it - a `TlsSession`'s ticket, std/http's kept
 # connection - is used again only under a configuration that is the same
 # object holding the same ones, so what one trust store, identity or
 # staple rule checked is never carried under another: set by assigning a
 # new configuration, or by assigning `roots`, `identity`, `now`,
-# `min_version`, `require_staple` or `ech_configs` on it in place. Objects
+# `min_version`, `require_staple`, `allow_leaf_anchor` or `ech_configs` on it in place. Objects
 # are told apart by `object_id`, and the references are held, so an
 # address freed and handed to a new configuration is never taken for the
 # old one. Certificates added to the same roots array in place are not
@@ -3518,6 +3532,7 @@ pub class TlsMadeUnder
   @now : Time?
   @min_version : TlsVersion
   @require_staple : Bool
+  @allow_leaf_anchor : Bool
   @ech_configs : Array(UInt8)?
 
   # What *config* holds now.
@@ -3527,6 +3542,7 @@ pub class TlsMadeUnder
     @now = @config.now
     @min_version = @config.min_version
     @require_staple = @config.require_staple
+    @allow_leaf_anchor = @config.allow_leaf_anchor
     @ech_configs = (list = @config.ech_configs) ? list.dup : nil
   end
 
@@ -3540,7 +3556,7 @@ pub class TlsMadeUnder
     mine = @identity
     return false unless mine.nil? ? identity.nil? : (!identity.nil? && mine.object_id == identity.object_id)
     return false unless @ech_configs == config.ech_configs
-    @now == config.now && @min_version == config.min_version && @require_staple == config.require_staple
+    @now == config.now && @min_version == config.min_version && @require_staple == config.require_staple && @allow_leaf_anchor == config.allow_leaf_anchor
   end
 end
 
