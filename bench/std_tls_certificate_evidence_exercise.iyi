@@ -1,0 +1,64 @@
+# Synthetic TLS cert evidence checks; driven by the adjacent Python test.
+import std/tls::{TlsClient, TlsConfig, TlsError, TlsVersion, TlsSession}
+import std/socket::{IyiSocket}
+import std/x509::{Certificate}
+import std/file::{File}
+
+def certs(path : String) : Array(Certificate)
+  Certificate.from_pem(File.read(path)).or_panic
+end
+
+def check(ok : Bool, message : String) : Nil
+  raise message unless ok
+end
+
+def drain(conn : TlsClient) : Nil
+  conn.write("hello")
+  while true
+    chunk = conn.read
+    break if chunk.is_a?(TlsError) || chunk.empty?
+  end
+end
+
+args = Program.args
+config = TlsConfig.new
+config.roots = certs(args[0])
+config.min_version = TlsVersion::TLS12
+session = TlsSession.new
+socket = IyiSocket.connect("127.0.0.1", args[1].to_i, 3000).or_panic
+result = TlsClient.over(socket, args[2], config, 3000, session)
+expected = args[3] == "-" ? nil : certs(args[3]).map { |c| c.raw }
+if args[4] == "fail"
+  check result.is_a?(TlsError), "rejected handshake returned a usable connection"
+  if result.is_a?(TlsError)
+    check socket.closed?, "refused TLS retained a usable socket"
+    presented = result.presented_certificates
+    actual = presented ? presented.map { |c| c.raw } : nil
+    check actual == expected, "wrong unauthenticated presented chain"
+    puts result.message
+  end
+  exit(0)
+end
+check result.is_a?(TlsClient), "expected a verified connection"
+if result.is_a?(TlsClient)
+  presented = result.presented_certificates
+  actual = presented ? presented.map { |c| c.raw } : nil
+  check actual == expected, "wrong wire-order presented chain"
+  check result.peer_certificates.map { |c| c.raw } == certs(args[4]).map { |c| c.raw }, "wrong verified path"
+  if args[5] == "resume"
+    drain(result)
+    check session.size > 0, "server did not send session ticket"
+    second_socket = IyiSocket.connect("127.0.0.1", args[1].to_i, 3000).or_panic
+    second = TlsClient.over(second_socket, args[2], config, 3000, session)
+    check second.is_a?(TlsClient), "resumption refused"
+    if second.is_a?(TlsClient)
+      check second.resumed?, "expected resumed connection"
+      check second.presented_certificates.nil?, "resumption invented presented certificates"
+      check second.peer_certificates.map { |c| c.raw } == certs(args[4]).map { |c| c.raw }, "resumption lost verified path"
+      drain(second)
+      second.abort
+    end
+  end
+  result.abort
+end
+puts "evidence checks passed"

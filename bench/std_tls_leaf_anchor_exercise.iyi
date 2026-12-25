@@ -1,0 +1,63 @@
+# Synthetic loopback and exact-leaf anchor tests; driven by the adjacent
+# Python test. No network services or trust configuration outside the fixture.
+import std/x509::{Certificate, X509, X509Error}
+import std/tls::{TlsClient, TlsConfig, TlsError, TlsVersion, TlsMadeUnder, TlsSession, TlsHeldTicket}
+import std/socket::{IyiSocket}
+import std/file::{File}
+import std/time::{Time}
+
+def read_certs(path : String) : Array(Certificate)
+  Certificate.from_pem(File.read(path)).or_panic
+end
+
+def check(condition : Bool, message : String) : Nil
+  raise message unless condition
+end
+
+args = Program.args
+if args[0] == "verify"
+  leaf = read_certs(args[1])[0]
+  roots = read_certs(args[2])
+  allowed = args[4] == "allow"
+  answer = X509.verify(leaf, [] of Certificate, roots, args[3],
+    distrusted: args[5] == "distrust" ? [leaf.raw] : nil, allow_leaf_anchor: allowed)
+  if answer.is_a?(X509Error)
+    puts answer.message
+    exit(2)
+  end
+  puts "verified #{answer.size}"
+  exit(0)
+end
+
+if args[0] == "policy"
+  config = TlsConfig.new
+  config.roots = read_certs(args[1])
+  check !config.allow_leaf_anchor, "exact-leaf trust must default off"
+  config.allow_leaf_anchor = true
+  check config.dup.allow_leaf_anchor, "dup lost explicit leaf trust policy"
+  held = TlsMadeUnder.new(config)
+  check held.same?(config), "same unchanged policy should match"
+  session = TlsSession.new
+  session.keep(TlsHeldTicket.new([1_u8], [] of UInt8, 0x1301,
+    0_i64, 1000_i64, 0_i64, "localhost", 443, held, nil, config.roots || [] of Certificate, 0_i64))
+  config.allow_leaf_anchor = false
+  check !held.same?(config), "policy change reused authentication"
+  check session.take("localhost", 443, config, 1_i64).nil?, "policy change reused a TLS ticket"
+  puts "policy checks passed"
+  exit(0)
+end
+
+config = TlsConfig.new
+config.roots = read_certs(args[1])
+config.allow_leaf_anchor = args[4] == "allow"
+config.min_version = TlsVersion::TLS12
+config.require_staple = args[5] == "staple"
+socket = IyiSocket.connect("127.0.0.1", args[2].to_i, 3000).or_panic
+result = TlsClient.over(socket, args[3], config, timeout_ms: 3000)
+if result.is_a?(TlsError)
+  check socket.closed?, "refused TLS handshake retained a usable socket"
+  puts result.message
+  exit(2)
+end
+defer result.abort
+puts "verified #{result.peer_certificates.size} #{result.version}"

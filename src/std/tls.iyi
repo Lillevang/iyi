@@ -581,11 +581,23 @@ pub struct TlsError
   # ech_required refusal, and nil on any other - and on an ech_required
   # refusal whose server sent none, which turned ECH off for it.
   getter retry_configs : Array(UInt8)?
+  # The complete parsed server Certificate list from a rejected handshake.
+  # These certificates are unauthenticated evidence, never a verified path.
+  # Nil if no complete list was parsed.
+  getter presented_certificates : Array(Certificate)?
+  @reason : String
 
   # *message*, the alert's name after it when there is one: the sentence
   # shows the alert, and the alert is the field, not the sentence.
-  def initialize(message : String, @alert : UInt8? = nil, @timed_out : Bool = false, @cancelled : Bool = false, @retry_configs : Array(UInt8)? = nil)
+  def initialize(message : String, @alert : UInt8? = nil, @timed_out : Bool = false, @cancelled : Bool = false, @retry_configs : Array(UInt8)? = nil, @presented_certificates : Array(Certificate)? = nil)
+    @reason = message
     @message = (alert = @alert) ? "tls: #{message} (#{TlsBytes.alert_word(alert)})" : "tls: #{message}"
+  end
+
+  # Attach handshake evidence without changing the original error fields.
+  def with_presented_certificates(certificates : Array(Certificate)?) : TlsError
+    return self unless certificates
+    TlsError.new(@reason, @alert, @timed_out, @cancelled, @retry_configs, certificates)
   end
 
   # A read that waited past its timeout, or that was cancelled: nothing was
@@ -683,6 +695,13 @@ pub class TlsConfig
   # answers in 1.2 is refused as one that does not speak 1.3; `TLS12`
   # offers 1.2 beside it (see the module's header for what it requires).
   property min_version : TlsVersion = TlsVersion::TLS13
+  # The newest version spoken. TLS13 by default. To offer only TLS 1.2,
+  # set both min_version and max_version to TLS12.
+  property max_version : TlsVersion = TlsVersion::TLS13
+  # Explicit ordered offer, replacing post_quantum and the default list.
+  # Nil preserves the existing offer. Assignment and inspection copy the
+  # list so callers cannot mutate the policy in place.
+  @named_groups : Array(String)? = nil
   # Whether X25519MLKEM768 is offered, its share sent beside X25519's (the
   # module's header has what it costs). On by default, as OpenSSL 3.5,
   # Chrome and Firefox have it; off, the ClientHello offers X25519,
@@ -695,6 +714,12 @@ pub class TlsConfig
   # status_request (RFC 7633, "must staple") always is. Off by default: a
   # staple that comes is checked either way (the module's header).
   property require_staple : Bool = false
+  # An exact non-CA certificate in the caller's explicit *roots* may
+  # directly anchor that same leaf. Off by default, and never applied
+  # to the system store. The leaf is still checked for the host, time,
+  # serverAuth and other leaf checks, and must prove possession of its
+  # private key during the TLS handshake. See X509.verify.
+  property allow_leaf_anchor : Bool = false
   # An ECHConfigList (RFC 9849 section 4) - a DNS HTTPS record's `ech`
   # value, or a refusal's `TlsError#retry_configs` - to encrypt the
   # ClientHello under: the name connected to, ALPN and the ticket go in
@@ -713,6 +738,58 @@ pub class TlsConfig
   property ech_grease : Bool = true
 
   def initialize
+  end
+
+  def named_groups : Array(String)?
+    (groups = @named_groups) ? groups.dup : nil
+  end
+
+  def named_groups=(groups : Array(String)?) : Array(String)?
+    copy = groups ? groups.dup : nil
+    IyiCross.publish(copy)
+    @named_groups = copy
+    copy ? copy.dup : nil
+  end
+
+  # Wire identifiers for this client's offered groups. Invalid explicit
+  # names are refused by offer_error before a connection is made.
+  def offered_groups : Array(Int32)
+    if explicit = @named_groups
+      return explicit.map do |name|
+        case name
+        when "X25519MLKEM768" then 0x11ec
+        when "X25519"         then 0x001d
+        when "secp256r1"      then 0x0017
+        when "secp384r1"      then 0x0018
+        else                       0
+        end
+      end
+    end
+    classical = [0x001d, 0x0017, 0x0018]
+    @post_quantum && @max_version == TlsVersion::TLS13 ? [0x11ec] + classical : classical
+  end
+
+  # Policies that cannot produce a coherent offer are errors, never
+  # silently corrected or broadened.
+  def offer_error : TlsError?
+    return TlsError.new("invalid TLS version range") unless (@min_version == TlsVersion::TLS12 || @min_version == TlsVersion::TLS13) &&
+                                                            (@max_version == TlsVersion::TLS12 || @max_version == TlsVersion::TLS13) && !(@min_version == TlsVersion::TLS13 && @max_version == TlsVersion::TLS12)
+    if @ech_configs && @min_version == TlsVersion::TLS12
+      return TlsError.new("ech_configs asks for an encrypted ClientHello, which is TLS 1.3's alone, and min_version for TLS 1.2 too")
+    end
+    groups = offered_groups
+    return TlsError.new("named_groups must contain at least one group") if groups.empty?
+    seen = [] of Int32
+    groups.each do |group|
+      return TlsError.new("named_groups contains an unsupported group") if group == 0
+      return TlsError.new("named_groups contains a duplicate group") if seen.includes?(group)
+      return TlsError.new("X25519MLKEM768 cannot be offered in TLS 1.2 alone") if @max_version == TlsVersion::TLS12 && group == 0x11ec
+      seen << group
+    end
+    if @min_version == TlsVersion::TLS12 && !groups.any? { |group| group != 0x11ec }
+      return TlsError.new("the TLS 1.2 offer requires a classical ECDHE group")
+    end
+    nil
   end
 
   # Sets `roots`: the certificates a server's chain must reach, replacing
@@ -760,8 +837,11 @@ pub class TlsConfig
     made.now = @now
     made.identity = @identity
     made.min_version = @min_version
+    made.max_version = @max_version
     made.post_quantum = @post_quantum
+    made.named_groups = @named_groups
     made.require_staple = @require_staple
+    made.allow_leaf_anchor = @allow_leaf_anchor
     made.ech_configs = @ech_configs
     made.ech_grease = @ech_grease
     made
@@ -2201,8 +2281,16 @@ end
 
 # A connection to a server, its handshake done.
 pub class TlsClient < TlsConnection
+  # Exact server Certificate list in wire order, nil when no complete
+  # Certificate was received (including resumed TLS 1.3 handshakes).
+  getter presented_certificates : Array(Certificate)? = nil
   @host : String
   @config : TlsConfig
+  @offer_min_version : TlsVersion = TlsVersion::TLS13
+  @offer_max_version : TlsVersion = TlsVersion::TLS13
+  @offered_groups : Array(Int32) = [] of Int32
+  @sent_groups : Array(Int32) = [] of Int32
+  @explicit_group_offer : Bool = false
   # *host* as server_name carries it and the certificate is checked for
   # (`server_name_for`), set when the handshake starts.
   @name : String = ""
@@ -2293,6 +2381,8 @@ pub class TlsClient < TlsConnection
   # safe to run twice.
   def self.connect(host : String, port : Int32, config : TlsConfig = TlsConfig.new, timeout_ms : Int32 = -1, session : TlsSession? = nil,
                    early_data : String | Array(UInt8) | Nil = nil) : TlsClient | TlsError
+    problem = config.offer_error
+    return problem if problem
     socket = IyiSocket.connect(host, port, timeout_ms)
     return TlsError.new("could not connect to #{host}:#{port}: #{socket.message}") if socket.is_a?(SocketError)
     return TlsError.new("the connection to #{host}:#{port} was cancelled") unless socket.is_a?(IyiSocket)
@@ -2321,6 +2411,18 @@ pub class TlsClient < TlsConnection
   # Runs the handshake: nil when it is done and the server checked, else
   # why not. `connect` and `over` call it.
   def handshake : TlsError?
+    @presented_certificates = nil
+    problem = shake_client
+    problem ? problem.with_presented_certificates(@presented_certificates) : nil
+  end
+
+  private def shake_client : TlsError?
+    problem = @config.offer_error
+    return problem if problem
+    @offer_min_version = @config.min_version
+    @offer_max_version = @config.max_version
+    @offered_groups = @config.offered_groups
+    @explicit_group_offer = !@config.named_groups.nil?
     name = TlsClient.server_name_for(@host)
     return name if name.is_a?(TlsError)
     @name = name
@@ -2360,7 +2462,7 @@ pub class TlsClient < TlsConnection
     random = Random::Secure.random_bytes(32)
     session = Random::Secure.random_bytes(32)
     ephemeral = nil.as(P256PrivateKey | P384PrivateKey | Nil)
-    if held = @session
+    if @offer_max_version == TlsVersion::TLS13 && (held = @session)
       @port = @socket.unix? ? 0 : (@socket.remote_port || 0)
       @made_under = TlsMadeUnder.new(@config)
       @offered = held.take(@host, @port, @config, TlsTime.now_ms)
@@ -2376,12 +2478,33 @@ pub class TlsClient < TlsConnection
     # runs once.
     kem = nil.as(MlKem768PrivateKey?)
     shares = [] of {Int32, Array(UInt8)}
-    if @config.post_quantum
-      pq = MlKem768PrivateKey.from_seed(Random::Secure.random_bytes(64))
-      kem = pq
-      shares << {GROUP_X25519MLKEM768, pq.encapsulation_key + public_key}
+    if @offer_max_version == TlsVersion::TLS13
+      if @explicit_group_offer
+        # The preferred group gets the initial share; others can be
+        # requested by HRR. This avoids unused P-curve keys.
+        first = @offered_groups[0]
+        if first == GROUP_X25519MLKEM768
+          pq = MlKem768PrivateKey.from_seed(Random::Secure.random_bytes(64))
+          kem = pq
+          shares << {first, pq.encapsulation_key + public_key}
+        elsif first == GROUP_X25519
+          shares << {first, public_key}
+        else
+          key = ec_ephemeral(first)
+          ephemeral = key
+          shares << {first, key.public_point}
+        end
+      else
+        # Keep the existing default initial shares and their shared key.
+        if @offered_groups.includes?(GROUP_X25519MLKEM768)
+          pq = MlKem768PrivateKey.from_seed(Random::Secure.random_bytes(64))
+          kem = pq
+          shares << {GROUP_X25519MLKEM768, pq.encapsulation_key + public_key}
+        end
+        shares << {GROUP_X25519, public_key}
+      end
     end
-    shares << {GROUP_X25519, public_key}
+    @sent_groups = shares.map { |s| s[0] }
     # Encrypted Client Hello (RFC 9849): with `ech_configs`, *hello* is the
     # ClientHelloInner - the one the transcript follows if the server takes
     # it - and *wire* the ClientHelloOuter that carries it encrypted;
@@ -2394,7 +2517,7 @@ pub class TlsClient < TlsConnection
       return made if made.is_a?(TlsError)
       ech = made
       @ech = made
-    elsif @config.ech_grease
+    elsif @offer_max_version == TlsVersion::TLS13 && @config.ech_grease
       grease = ech_grease(client_hello(random, session, shares, nil, Array(UInt8).new, TlsEch::INNER))
       @grease_ech = true
     end
@@ -2462,11 +2585,29 @@ pub class TlsClient < TlsConnection
       if (offered = @offered) && TlsSuites.sha384?(offered.suite) != TlsSuites.sha384?(reply.suite)
         @offered = nil
       end
-      if reply.named_group == GROUP_SECP256R1 || reply.named_group == GROUP_SECP384R1
-        key = ec_ephemeral(reply.named_group)
-        ephemeral = key
-        shares = [{reply.named_group, key.public_point}]
+      if reply.named_group != 0
+        # An offered group without a sent share was selected. Discard
+        # earlier keys and make precisely the requested share.
+        ephemeral = nil
+        kem = nil
+        group = reply.named_group
+        if group == GROUP_X25519 || group == GROUP_X25519MLKEM768
+          private_key = Random::Secure.random_bytes(32)
+          public_key = TlsBytes.of(X25519.public_key(private_key))
+          if group == GROUP_X25519MLKEM768
+            pq = MlKem768PrivateKey.from_seed(Random::Secure.random_bytes(64))
+            kem = pq
+            shares = [{group, pq.encapsulation_key + public_key}]
+          else
+            shares = [{group, public_key}]
+          end
+        else
+          key = ec_ephemeral(group)
+          ephemeral = key
+          shares = [{group, key.public_point}]
+        end
       end
+      @sent_groups = shares.map { |s| s[0] }
       # The second ClientHelloInner goes in a second ClientHelloOuter,
       # sealed by the same HPKE context, its enc empty (section 6.1.5); a
       # GREASE extension goes again as it was (section 6.2.1).
@@ -2681,7 +2822,7 @@ pub class TlsClient < TlsConnection
   # it is refused: the inner must not offer it (section 6.1), and a server
   # that answered the outer in it would leave no room for a confirmation.
   private def ech_offer(list : Array(UInt8)) : TlsEchOffer | TlsError
-    return TlsError.new("ech_configs asks for an encrypted ClientHello, which is TLS 1.3's alone, and min_version for TLS 1.2 too") if @config.min_version == TlsVersion::TLS12
+    return TlsError.new("ech_configs asks for an encrypted ClientHello, which is TLS 1.3's alone, and min_version for TLS 1.2 too") if @offer_min_version == TlsVersion::TLS12
     configs = TlsEchConfig.read_list(list)
     return TlsError.new("ech_configs is not an ECHConfigList: #{configs}") if configs.is_a?(String)
     configs.each do |config|
@@ -2875,10 +3016,11 @@ pub class TlsClient < TlsConnection
   # marker, or GREASE.
   private def client_hello(random : Array(UInt8), session : Array(UInt8), shares : Array({Int32, Array(UInt8)}), cookie : Array(UInt8)?, prefix : Array(UInt8),
                            ech : Array(UInt8)? = nil) : Array(UInt8)
-    tls12 = @config.min_version == TlsVersion::TLS12
+    tls12 = @offer_min_version == TlsVersion::TLS12
+    tls13 = @offer_max_version == TlsVersion::TLS13
     body = [3_u8, 3_u8] + random + [32_u8] + session
     # TLS 1.3's suites, then TLS 1.2's when it is asked for.
-    suites = [0x13_u8, 0x01_u8, 0x13_u8, 0x02_u8, 0x13_u8, 0x03_u8]
+    suites = tls13 ? [0x13_u8, 0x01_u8, 0x13_u8, 0x02_u8, 0x13_u8, 0x03_u8] : [] of UInt8
     TlsSuites::TLS12.each { |suite| suites = suites + TlsBytes.u16(suite) } if tls12
     body = body + TlsBytes.u16(suites.size) + suites + [1_u8, 0_u8]
     extensions = [] of UInt8
@@ -2893,8 +3035,9 @@ pub class TlsClient < TlsConnection
     # handshakes a round trip; a P-384 share sent up front would cost every
     # handshake a P-384 key made and dropped (0.35 ms, std/p384's header
     # measures).
-    groups = @config.post_quantum ? [0_u8, 8_u8, 0x11_u8, 0xec_u8] : [0_u8, 6_u8]
-    extensions = extensions + TlsBytes.extension(10, groups + [0_u8, 0x1d_u8, 0_u8, 0x17_u8, 0_u8, 0x18_u8])
+    groups = [] of UInt8
+    @offered_groups.each { |group| groups = groups + TlsBytes.u16(group) }
+    extensions = extensions + TlsBytes.extension(10, TlsBytes.u16(groups.size) + groups)
     schemes = [] of UInt8
     SIGNATURE_SCHEMES.each { |s| schemes = schemes + TlsBytes.u16(s) }
     extensions = extensions + TlsBytes.extension(13, TlsBytes.u16(schemes.size) + schemes)
@@ -2902,10 +3045,12 @@ pub class TlsClient < TlsConnection
     # request extensions - a stapled response asked of every server.
     extensions = extensions + TlsBytes.extension(5, [1_u8, 0_u8, 0_u8, 0_u8, 0_u8])
     # TLS 1.3, then 1.2 when it is asked for.
-    extensions = extensions + TlsBytes.extension(43, tls12 ? [4_u8, 3_u8, 4_u8, 3_u8, 3_u8] : [2_u8, 3_u8, 4_u8])
-    entries = [] of UInt8
-    shares.each { |s| entries = entries + TlsBytes.u16(s[0]) + TlsBytes.u16(s[1].size) + s[1] }
-    extensions = extensions + TlsBytes.extension(51, TlsBytes.u16(entries.size) + entries)
+    if tls13
+      extensions = extensions + TlsBytes.extension(43, tls12 ? [4_u8, 3_u8, 4_u8, 3_u8, 3_u8] : [2_u8, 3_u8, 4_u8])
+      entries = [] of UInt8
+      shares.each { |s| entries = entries + TlsBytes.u16(s[0]) + TlsBytes.u16(s[1].size) + s[1] }
+      extensions = extensions + TlsBytes.extension(51, TlsBytes.u16(entries.size) + entries)
+    end
     unless @config.alpn.empty?
       names = [] of UInt8
       @config.alpn.each do |protocol|
@@ -2970,9 +3115,10 @@ pub class TlsClient < TlsConnection
     end
     # With TLS 1.2 asked for, a ServerHello with no supported_versions is
     # 1.2's; without, it is a server that does not speak 1.3, refused below.
-    if !seen.has_key?(43) && @config.min_version == TlsVersion::TLS12
+    if !seen.has_key?(43) && @offer_min_version == TlsVersion::TLS12
       return server_hello12(version, random, echo, suite, compression, found, session)
     end
+    return TlsError.new("the server chose TLS 1.3, which was not offered", TlsAlert::PROTOCOL_VERSION) if @offer_max_version == TlsVersion::TLS12
     return TlsError.new("a ServerHello of legacy version #{version}", TlsAlert::PROTOCOL_VERSION) unless version == 0x0303
     return TlsError.new("a ServerHello that does not echo the session id", TlsAlert::ILLEGAL_PARAMETER) unless echo == session
     unless suite == TlsSuites::AES_128_GCM || suite == TlsSuites::AES_256_GCM || suite == TlsSuites::CHACHA20_POLY1305
@@ -2999,13 +3145,13 @@ pub class TlsClient < TlsConnection
         if retry
           # Section 4.1.4: a group not offered, or the one whose share was
           # sent, is illegal_parameter.
-          if group == GROUP_X25519 || (group == GROUP_X25519MLKEM768 && @config.post_quantum)
+          if @sent_groups.includes?(group)
             return TlsError.new("a HelloRetryRequest for the #{group_name(group)} share already sent", TlsAlert::ILLEGAL_PARAMETER)
           end
-          return TlsError.new("a HelloRetryRequest for group #{group}, which was not offered", TlsAlert::ILLEGAL_PARAMETER) unless group == GROUP_SECP256R1 || group == GROUP_SECP384R1
+          return TlsError.new("a HelloRetryRequest for group #{group}, which was not offered", TlsAlert::ILLEGAL_PARAMETER) unless @offered_groups.includes?(group)
           return TlsError.new("a HelloRetryRequest's key_share cut short", TlsAlert::DECODE_ERROR) unless field.done?
         else
-          offered = group == GROUP_X25519 || group == GROUP_SECP256R1 || group == GROUP_SECP384R1 || (group == GROUP_X25519MLKEM768 && @config.post_quantum)
+          offered = @offered_groups.includes?(group)
           return TlsError.new("a key share for group #{group}, which was not offered", TlsAlert::ILLEGAL_PARAMETER) unless offered
           share = field.bytes(field.u16)
           return TlsError.new("a key share cut short", TlsAlert::DECODE_ERROR) if field.short? || !field.done?
@@ -3062,7 +3208,7 @@ pub class TlsClient < TlsConnection
     # not choose 1.2: one that writes the sentinel read a ClientHello from
     # which something between took 1.3 out.
     tail = TlsBytes.hex(random[24, 8])
-    if tail == DOWNGRADE_TLS12 || tail == DOWNGRADE_TLS11
+    if @offer_max_version == TlsVersion::TLS13 && (tail == DOWNGRADE_TLS12 || tail == DOWNGRADE_TLS11)
       return TlsError.new("a TLS 1.2 ServerHello carrying RFC 8446's downgrade sentinel, where TLS 1.3 was offered: a downgrade", TlsAlert::ILLEGAL_PARAMETER)
     end
     return TlsError.new("a TLS 1.2 ServerHello with a session id of #{echo.size} bytes", TlsAlert::ILLEGAL_PARAMETER) if echo.size > 32
@@ -3200,9 +3346,11 @@ pub class TlsClient < TlsConnection
     # RFC 8446 section 4.4.2.4: an empty Certificate from a server is a
     # decode_error.
     return TlsError.new("the server sent no certificate", TlsAlert::DECODE_ERROR) if chain.empty?
+    @presented_certificates = chain
     roots = @config.trusted_roots
     return roots if roots.is_a?(TlsError)
-    verified = X509.verify(chain[0], chain[1, chain.size - 1], roots, @name, @config.now || Time.utc, distrusted: @config.distrusted)
+    verified = X509.verify(chain[0], chain[1, chain.size - 1], roots, @name, @config.now || Time.utc,
+      distrusted: @config.distrusted, allow_leaf_anchor: @config.allow_leaf_anchor && !@config.roots.nil?)
     return TlsError.new("the server's certificate is not trusted: #{verified.message}", TlsAlert::BAD_CERTIFICATE) if verified.is_a?(X509Error)
     @peer_certificates = verified
     chain
@@ -3265,7 +3413,12 @@ pub class TlsClient < TlsConnection
     end
     response = OcspResponse.parse(der)
     return TlsError.new("the stapled OCSP response: #{response.message}", TlsAlert::BAD_CERTIFICATE_STATUS_RESPONSE) if response.is_a?(OcspError)
-    verdict = response.verify(leaf, @peer_certificates[1], @config.now || Time.utc, distrusted: @config.distrusted)
+    # A directly trusted leaf has no authenticated issuer in its path.
+    # Do not silently drop a staple or verify it against a peer-supplied,
+    # unauthenticated issuer. Fail closed until the caller supplies a CA path.
+    issuer = @peer_certificates[1]?
+    return TlsError.new("cannot check the stapled OCSP response without a verified issuer", TlsAlert::BAD_CERTIFICATE_STATUS_RESPONSE) unless issuer
+    verdict = response.verify(leaf, issuer, @config.now || Time.utc, distrusted: @config.distrusted)
     return TlsError.new("the stapled OCSP response: #{verdict.message}", TlsAlert::BAD_CERTIFICATE_STATUS_RESPONSE) if verdict.is_a?(OcspError)
     @ocsp_response = response
     @ocsp_status = verdict.status
@@ -3443,7 +3596,7 @@ pub class TlsClient < TlsConnection
     return TlsError.new("a ServerKeyExchange whose curve is not a named one (type #{curve_type})", TlsAlert::ILLEGAL_PARAMETER) unless curve_type == 3
     # X25519MLKEM768 is offered for TLS 1.3's key_share alone: the draft
     # defines no ServerKeyExchange for it.
-    return TlsError.new("a ServerKeyExchange in group #{group}, which was not offered for TLS 1.2", TlsAlert::ILLEGAL_PARAMETER) unless GROUPS12.includes?(group)
+    return TlsError.new("a ServerKeyExchange in group #{group}, which was not offered for TLS 1.2", TlsAlert::ILLEGAL_PARAMETER) unless GROUPS12.includes?(group) && @offered_groups.includes?(group)
     return TlsError.new("an X25519 share of #{point.size} bytes", TlsAlert::ILLEGAL_PARAMETER) if group == GROUP_X25519 && point.size != 32
     signed = randoms + body[0, 4 + point.size]
     ok = signed12?("a ServerKeyExchange", leaf, scheme, signed, signature)
@@ -3492,13 +3645,14 @@ end
 # that decide whom the connection trusts, what it presented and whether
 # it named its server in the clear: the roots, the identity, the time
 # certificates were checked at, the oldest version spoken, whether an
-# OCSP staple was required, and the ECHConfigList it was encrypted under.
+# OCSP staple was required, whether exact leaf anchors were enabled, and
+# the ECHConfigList it was encrypted under.
 # Whatever was made under it - a `TlsSession`'s ticket, std/http's kept
 # connection - is used again only under a configuration that is the same
 # object holding the same ones, so what one trust store, identity or
 # staple rule checked is never carried under another: set by assigning a
 # new configuration, or by assigning `roots`, `identity`, `now`,
-# `min_version`, `require_staple` or `ech_configs` on it in place. Objects
+# `min_version`, `require_staple`, `allow_leaf_anchor` or `ech_configs` on it in place. Objects
 # are told apart by `object_id`, and the references are held, so an
 # address freed and handed to a new configuration is never taken for the
 # old one. Certificates added to the same roots array in place are not
@@ -3517,7 +3671,10 @@ pub class TlsMadeUnder
   @identity : TlsIdentity?
   @now : Time?
   @min_version : TlsVersion
+  @max_version : TlsVersion
+  @offered_groups : Array(Int32)
   @require_staple : Bool
+  @allow_leaf_anchor : Bool
   @ech_configs : Array(UInt8)?
 
   # What *config* holds now.
@@ -3526,7 +3683,10 @@ pub class TlsMadeUnder
     @identity = @config.identity
     @now = @config.now
     @min_version = @config.min_version
+    @max_version = @config.max_version
+    @offered_groups = @config.offered_groups
     @require_staple = @config.require_staple
+    @allow_leaf_anchor = @config.allow_leaf_anchor
     @ech_configs = (list = @config.ech_configs) ? list.dup : nil
   end
 
@@ -3540,7 +3700,8 @@ pub class TlsMadeUnder
     mine = @identity
     return false unless mine.nil? ? identity.nil? : (!identity.nil? && mine.object_id == identity.object_id)
     return false unless @ech_configs == config.ech_configs
-    @now == config.now && @min_version == config.min_version && @require_staple == config.require_staple
+    @now == config.now && @min_version == config.min_version && @max_version == config.max_version &&
+      @offered_groups == config.offered_groups && @require_staple == config.require_staple && @allow_leaf_anchor == config.allow_leaf_anchor
   end
 end
 
