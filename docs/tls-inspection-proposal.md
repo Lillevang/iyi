@@ -26,6 +26,10 @@ critical-extension and distrust checks remain; the peer must still prove
 possession of the private key during TLS. A distinct certificate with the same
 subject and public key is not the pinned certificate.
 
+A valid ordinary CA path takes precedence over exact leaf anchoring. Direct
+leaf trust is a fallback only after ordinary path search fails without
+exceeding the security resource bounds.
+
 An explicitly anchored leaf has no issuer path to authenticate its certificate
 signature: trust rests on the exact certificate supplied by the caller. The
 verified path has one certificate and no artificial root. With that path,
@@ -39,7 +43,8 @@ certificate, wrong hostname, wrong EKU, unhandled critical extension, explicit
 distrust, TLS key usage without digitalSignature, malformed CertificateVerify,
 missing required staple, presented staple with no authenticated issuer, and
 changing the leaf-anchor option after obtaining a cached ticket. Normal CA
-paths and default CA-only behavior should remain unchanged.
+paths and default CA-only behavior should remain unchanged; a mixed leaf/CA
+trust bundle should return the valid CA path.
 
 ## Proposed: expose the exact peer-presented certificate list
 

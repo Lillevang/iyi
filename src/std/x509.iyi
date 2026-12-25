@@ -674,8 +674,10 @@ pub struct X509
   # distrust checks still apply; its issuer signature is not used to
   # establish trust because the caller explicitly trusted the certificate
   # itself. A different certificate with the same name or key does not
-  # match. The returned path has one certificate. With the default false,
-  # no leaf can anchor itself, and the usual CA path is required.
+  # match. An ordinary valid CA path takes precedence; only if no such path
+  # exists within the search bounds does this return a one-certificate
+  # path. A search exceeding those bounds is still refused. With the
+  # default false, no leaf can anchor itself, and the usual CA path is required.
   #
   # ```iyi
   # import std/x509::{Certificate, X509, X509Error, SigningKey}
@@ -695,15 +697,18 @@ pub struct X509
     search = X509Search.new(intermediates, roots, now, purpose, distrusted)
     problem = distrusted_error(leaf, search.distrusted, search.distrusted_keys)
     return X509Error.new(problem) if problem
-    if allow_leaf_anchor && roots.any? { |root| !root.ca && root.raw == leaf.raw }
-      return [leaf]
-    end
     chain = grow([leaf], 0, search)
     return chain if chain
     spent = search.spent
     return X509Error.new(spent) if spent
     if search.checks > MAX_SIGNATURE_CHECKS
       return X509Error.new("no chain from #{leaf.subject_name} within #{MAX_SIGNATURE_CHECKS} signature checks")
+    end
+    # Prefer a complete authenticated CA path when available (for example
+    # to check a stapled OCSP response). Do not use the exact-leaf fallback
+    # if path search exceeded its resource bounds.
+    if allow_leaf_anchor && roots.any? { |root| !root.ca && root.raw == leaf.raw }
+      return [leaf]
     end
     return X509Error.new(search.failures[0]) unless search.failures.empty?
     X509Error.new("no certificate here issued #{leaf.issuer_name}, the issuer of #{leaf.subject_name}")

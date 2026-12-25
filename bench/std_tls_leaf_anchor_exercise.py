@@ -49,6 +49,9 @@ class LeafAnchors(unittest.TestCase):
         }
         for label, cert in cls.certs.items():
             (cls.work / f"{label}.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        (cls.work / "mixed.pem").write_bytes(
+            pki.leaves["p256"].public_bytes(serialization.Encoding.PEM) +
+            pki.inter.public_bytes(serialization.Encoding.PEM))
         cls.key = cls.work / "key.pem"
         cls.key.write_bytes(pki.keys["p256"].private_bytes(serialization.Encoding.PEM,
                             serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
@@ -74,6 +77,8 @@ class LeafAnchors(unittest.TestCase):
         self.verify("same-key", "leaf", expected=2)
         self.verify("untrusted", "leaf", expected=2)
         self.verify("leaf", "root", expected=2)
+        self.assertIn("verified 2", self.verify("leaf", "mixed"))
+        self.assertIn("verified 2", self.verify("leaf", "mixed", allow=False))
 
     def test_leaf_checks_still_apply(self):
         for label in ("expired", "future", "client-auth", "critical", "wrong-name"):
@@ -127,6 +132,7 @@ class LeafAnchors(unittest.TestCase):
             with self.subTest(version=version):
                 port = self.serve_ssl(version)
                 self.connect("leaf", port, contains=f"verified 1 {label}")
+                self.connect("mixed", port, contains=f"verified 2 {label}")
                 self.connect("leaf", port, allow=False, expected=2)
                 self.connect("same-key", port, expected=2)
                 self.connect("leaf", port, host="another.test", expected=2)
